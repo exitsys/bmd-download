@@ -5,9 +5,10 @@
 # 用法: bash bmd.sh link|download|probe ...  (详见 README.md 或 bmd.sh help)
 set -u
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 CACHE="$HOME/.bmd"; mkdir -p "$CACHE"
+rm -f "$CACHE/http_warned" 2>/dev/null   # v1.2.0 及之前的"永久只告警一次"标志, 现改为每次运行提示一次
 PY=""   # 探测可用的python(跳过Windows商店stub, 它无输出)
 for _c in python python3; do
   _p=$(command -v "$_c" 2>/dev/null) || continue
@@ -25,10 +26,19 @@ load_edges() { # $1=目标数组名; 从 ips.txt 读前5个IP (不用mapfile, �
     < <(awk '!/^#/{print $1}' "$CACHE/ips.txt" 2>/dev/null | head -5)
 }
 
-usage() {
-  cat <<'EOF'
-bmd.sh — Blackmagic 官网大文件下载一体化工具 v1.1.0
+free_bytes() { df -Pk "$1" 2>/dev/null | awk 'END{ if (NF>=6 && $4 ~ /^[0-9]+$/) print $4*1024 }'; }   # 所在磁盘剩余字节, 取不到则输出空
+current_route() { cat "$CACHE/proxy" 2>/dev/null; }
+warn_http() { # 走 http 明文路由时每次运行提示一次。apicall 都在 $() 子 shell 里执行, 所以放在主 shell 的调用点
+  [ "$(current_route)" = direct-http ] || return 0
+  [ "${http_warned:-0}" = 1 ] && return 0
+  http_warned=1
+  log "⚠️ 没有可用代理, 官网 API 正走 http 明文直连(BMD 边缘对大陆 IP 强制 301 降级, 80 端口可用)"
+  log "   明文通道可被窃听或篡改。脚本只校验了返回直链的域名; zip CRC 能发现意外损坏, 但不能证明内容没被改过。建议配置 BMD_PROXY"
+}
 
+usage() {
+  echo "bmd.sh — Blackmagic 官网大文件下载一体化工具 v$VERSION"
+  cat <<'EOF'
 用法:
   bmd.sh link <产品> <windows|winarm|mac|linux>
       查最新版本并换取直链, 打印 URL/大小/有效期 (可粘到 IDM/FDM/浏览器)
@@ -36,8 +46,9 @@ bmd.sh — Blackmagic 官网大文件下载一体化工具 v1.1.0
       全自动下载: 换链 → 优选节点 → 断点续传 → 自动换链/换节点 → zip CRC 校验
       --no-probe   跳过优选测速, 用默认 DNS
       --probe      强制重新优选(忽略缓存; 海外直连型网络默认跳过优选, 用它强制)
-      --parallel[=N]  强制分块并行模式(N=worker数, 默认6): 全网段拥堵时各边缘路径
-                   带宽独立可叠加, 64MB分块×N节点并行; 连续3次卡速也会自动切入
+      --parallel[=N]  强制分块并行模式(N=worker数, 默认=可用优选节点数, 最多5):
+                   各边缘节点带宽独立可叠加, 按块并行下载"文件末尾之后"的部分,
+                   已下部分原样保留; 连续3次断线/卡速没下完也会自动切入
   bmd.sh list
       列出官网全目录产品线 (BMD全系: 达芬奇/驱动/固件/Fusion/ATEM/SDK等39条线)
   bmd.sh versions <产品键> [平台]
@@ -48,7 +59,8 @@ bmd.sh — Blackmagic 官网大文件下载一体化工具 v1.1.0
       结果存 ~/.bmd/ips.txt, 12小时内自动复用
 
 产品键:
-  studio | free                    达芬奇(最新版, 走快捷接口)
+  studio                            达芬奇 Studio 最新版(走快捷接口)
+                                    (免费版 free 要求完整注册表单, 本脚本不支持, 请去官网页面下载)
   <目录产品键>                      其它BMD软件(走官网全目录), 如 desktop-video / fusion-studio / camera / atem
   <目录产品键>@<版本>               指定历史版本, 如 desktop-video@16.3 (版本号见 versions 输出)
 
@@ -83,7 +95,14 @@ want_test() { # $1=路由token; 判定标准: latest-version 返回JSON
 find_proxy() { # → stdout: 路由token(direct|direct-http|代理URL); 全部候选失败输出空串
   local cached=""
   [ -s "$CACHE/proxy" ] && cached=$(cat "$CACHE/proxy")
-  if [ -n "$cached" ] && want_test "$cached"; then echo "$cached"; return; fi
+  if [ -n "$cached" ]; then
+    # 明文路由只缓存 10 分钟: 代理恢复后能自动回到 https, 不会因为一次抖动长期停在明文
+    if [ "$cached" = direct-http ]; then
+      local ts; ts=$(cat "$CACHE/proxy_ts" 2>/dev/null || echo 0)
+      [ $(( $(date +%s) - ts )) -lt 600 ] || cached=""
+    fi
+    if [ -n "$cached" ] && want_test "$cached"; then echo "$cached"; return; fi
+  fi
   local p
   # direct-http(http明文)放最末: 仅当代理与https直连全部不可用时才回落, 避免有可用代理的用户被静默降级成明文
   for p in "${BMD_PROXY:-}" direct \
@@ -91,7 +110,7 @@ find_proxy() { # → stdout: 路由token(direct|direct-http|代理URL); 全部�
            "socks5h://127.0.0.1:10808" "socks5h://127.0.0.1:10809" "socks5h://127.0.0.1:1080" \
            "${ALL_PROXY:-}" "${https_proxy:-}" direct-http; do
     [ -n "$p" ] || continue
-    if want_test "$p"; then echo "$p" > "$CACHE/proxy"; echo "$p"; return; fi
+    if want_test "$p"; then echo "$p" > "$CACHE/proxy"; date +%s > "$CACHE/proxy_ts"; echo "$p"; return; fi
   done
   echo ""; return
 }
@@ -99,12 +118,7 @@ set_route() { # $1=find_proxy输出的token → 设置 route_base/route_np/route
   route_base="https://www.blackmagicdesign.com"; route_np='*'; route_px=()
   case "${1:-}" in
     direct) ;;
-    direct-http)
-      route_base="http://www.blackmagicdesign.com"
-      if [ ! -f "$CACHE/http_warned" ]; then : > "$CACHE/http_warned"  # apicall常在$()子shell中执行, 变量防重不跨子shell, 用标志文件
-        log "⚠️ 无可用代理, 官网API回落 http 明文直连(BMD边缘对大陆IP强制301降级, 80端口服务完好)"
-        log "   明文通道理论上可被篡改, 已强制校验直链域名; 换到的http签名直链无法升级https(改写即404), 下载完成后zip CRC校验兜底; 建议配置 BMD_PROXY"
-      fi ;;
+    direct-http) route_base="http://www.blackmagicdesign.com" ;;   # 告警在主 shell 里做, 见 warn_http
     "") return 1 ;;
     *) route_np=''; route_px=(-x "$1") ;;
   esac
@@ -261,7 +275,7 @@ CN = ('120.52','180.163','111.13','223.','119.147','120.253','116.129','36.103',
 seen, ips = set(), []
 for r in ranges:
     first = str(ipaddress.ip_network(r).network_address)
-    if first.startswith(CN): continue  # CF中国节点只服务ICP备案站, 官网没备案会403
+    if first.startswith(CN): continue  # CF中国网段从国内抽测为连接超时, 不可用
     p16 = first.rsplit('.', 2)[0]
     if p16 not in seen:
         seen.add(p16); ips.append(first)
@@ -311,6 +325,7 @@ print('\n'.join(ips))" "$CACHE/cfips.json" | tr -d '\r' > "$CACHE/cand.txt"  # W
 # ---------- 目录查询子命令 ----------
 cmd_list() { # list: 列出官网全目录的产品线
   fetch_catalog || return 1
+  warn_http
   "$PY" -c "
 import json, sys
 d = json.load(open(sys.argv[1], encoding='utf-8'))
@@ -331,6 +346,7 @@ print('查看版本: bmd.sh versions <产品键> [平台]   下载: bmd.sh downl
 
 cmd_versions() { # versions <产品键> [平台]: 按新到旧列版本
   fetch_catalog || return 1
+  warn_http
   "$PY" -c "
 import json, sys
 prod = sys.argv[2]
@@ -359,10 +375,9 @@ for name in sorted(rows, key=lambda k: -rows[k][0]):
 }
 
 # ---------- 下载 ----------
-# ---------- zip 校验(单线程/并行两条路径共用) ----------
-verify_zip() { # $1=文件路径(Git Bash路径) → 0=CRC通过; 非.zip或BMD_LIMIT模式直接通过
-  [ -z "${BMD_LIMIT:-}" ] || return 0
-  [[ "$1" == *.zip ]] || return 0
+verify_zip() { # $1=文件路径 → 返回 0=CRC通过  3=未做CRC(非zip或测试模式, 只核对了字节数)  1=CRC失败
+  [ -z "${BMD_LIMIT:-}" ] || return 3
+  [[ "$1" == *.zip ]] || return 3
   local zpath="$1"
   command -v cygpath >/dev/null 2>&1 && zpath=$(cygpath -w "$zpath")  # env变量不做MSYS自动转换,需手动转Windows路径
   log "zip CRC 校验中(9-10GB约需1-3分钟)..."
@@ -372,132 +387,212 @@ p = os.environ['BMD_ZIP']
 bad = zipfile.ZipFile(p).testzip()
 print('CRC_OK' if bad is None else 'CRC_BAD:'+bad)")
   log "CRC: $crc"
-  [ "$crc" = "CRC_OK" ]
+  [ "$crc" = "CRC_OK" ] && return 0
+  return 1
 }
 
-# ---------- 分块并行下载(全网段拥堵模式) ----------
-# 2026-10-28 实测: 晚高峰所有边缘节点单路径都被限到 0.1-0.5MB/s, 但不同节点的路径
-# 带宽互相独立 —— 6 worker 各钉一个节点按 64MB 分块下载, 总吞吐可线性叠加(实测 5.7x)。
-# 块级断点续传 + 旧单线程残档前缀回收 + 带锁换链(防多worker同时触发限流) + 缺块重扫。
+finish_download() { # $1=文件路径: 字节数已核对一致后做内容校验, 如实打印结论 → 0=成功
+  verify_zip "$1"
+  local vrc=$?
+  case $vrc in
+    0) log "✅ 大小一致, zip CRC 校验通过: $1" ;;
+    3) log "✅ 大小一致: $1"
+       log "ℹ️ 未做内容校验(非 zip 文件或 BMD_LIMIT 测试模式), 只核对了字节数" ;;
+    *) log "❌ zip CRC 校验失败! 删除残文件重跑"; return 1 ;;
+  esac
+  return 0
+}
+
+# ---------- 分块并行下载(全网段拥堵 / 频繁断线模式) ----------
+# 2026-10-28 实测: 拥堵时所有边缘节点单路径都被限速, 但不同节点的路径带宽互相独立,
+# 多 worker 各钉一个节点按块并行, 总吞吐可叠加。
+# v1.3.0 重写, 三条原则:
+#  1) 单线程已下的文件原样保留, 并行只下载"文件末尾之后"的部分, 不拷贝、不删除已有数据。
+#     (v1.2.0 是先删掉残档再从头下, 而且磁盘峰值要 2 倍文件大小)
+#  2) worker 在块内断点续传, 连接频繁被重置(rc=56)时也能推进。(v1.2.0 每次断开都从块头重下)
+#  3) 收尾时按顺序把块追加到文件末尾, 追加成功的块随即删除。任何时刻文件都是有效前缀,
+#     中途失败后单线程可以从文件末尾直接续传。
+pd_truncate() { # $1=文件 $2=保留的字节数(其后的内容截掉)
+  local f="$1"
+  command -v cygpath >/dev/null 2>&1 && f=$(cygpath -w "$f")
+  "$PY" -c "import sys; open(sys.argv[1],'r+b').truncate(int(sys.argv[2]))" "$f" 2>/dev/null \
+    || log "❌ 截断 $1 失败, 请手动处理后再重跑"
+}
+
 pd_renew() { # 带锁换链: 并发 worker 只有一个真正调用, 其余等待后重读
-  local lock="$CACHE/renew.lock" waited=0
+  local lock="$CACHE/renew.lock" waited=0 age new
   until mkdir "$lock" 2>/dev/null; do
-    # 超过120s的锁视为残留(进程被杀), 强制接管
-    [ $(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || echo 0) )) -gt 120 ] && { rm -rf "$lock"; continue; }
+    age=$(( $(date +%s) - $(stat -c %Y "$lock" 2>/dev/null || stat -f %m "$lock" 2>/dev/null || echo 0) ))
+    [ "$age" -gt 120 ] && { rm -rf "$lock"; continue; }   # 超过120s的锁视为残留(进程被杀), 强制接管
     sleep 5; waited=$((waited+5)); [ $waited -ge 90 ] && return 1
   done
-  bash "$0" link "$1" "$2" 2>/dev/null | grep -m1 '^https\?://' > "$CACHE/pd_url"
+  new=$(bash "$0" link "$1" "$2" 2>/dev/null | grep -m1 '^https\?://')
   rm -rf "$lock"
-  grep -q '^https\?://' "$CACHE/pd_url"
+  if [ -n "$new" ]; then echo "$new" > "$CACHE/pd_url"; return 0; fi
+  return 1
 }
 
-pd_worker() { # $1=worker编号: 轮到自己名下的块, 逐块下载(块级续传)
-  local w=$1 idx start want p tmp edge tries rc
-  for (( idx=w; idx<pd_total; idx+=pd_nwork )); do
-    p="$pd_parts/part_$(printf '%04d' $idx)"
-    want=$pd_chunk; [ $(( (idx+1)*pd_chunk )) -gt $pd_expected ] && want=$(( pd_expected - idx*pd_chunk ))
-    [ -s "$p" ] && [ "$(fsize "$p")" = "$want" ] && continue
-    start=$(( idx*pd_chunk ))
-    for tries in 1 2 3 4 5 6; do
-      edge=${pd_edges[$(( (idx+tries) % ${#pd_edges[@]} ))]}
-      local res=()
-      [ -n "$edge" ] && res=(--resolve "$DLHOST:443:$edge" --resolve "$DLHOST:80:$edge")  # 双端口: http直链也钉得住
-      tmp="$p.tmp.$$"
-      curl -sf ${res[@]+"${res[@]}"} -r $start-$(( start+want-1 )) -o "$tmp" \
+pd_bounds() { # $1=块号 → 设置 pd_ns pd_ne(块的原始范围) pd_start pd_want(实际要下的范围; 0 表示已被文件覆盖)
+  pd_ns=$(( pd_base + $1 * pd_chunk ))
+  pd_ne=$(( pd_ns + pd_chunk )); [ "$pd_ne" -gt "$pd_expected" ] && pd_ne=$pd_expected
+  pd_start=$pd_ns; [ "$pd_start" -lt "$pd_s0" ] && pd_start=$pd_s0
+  pd_want=$(( pd_ne - pd_start ))
+}
+
+pd_part_ok() { # $1=块文件 $2=应有的字节数
+  [ -s "$1" ] && [ "$(fsize "$1")" = "$2" ]
+}
+
+pd_count() { # stdout: "<已完成块数> <未完成块数>"
+  local k d=0 m=0
+  for (( k=0; k<pd_total; k++ )); do
+    pd_bounds "$k"; [ "$pd_want" -gt 0 ] || continue
+    if pd_part_ok "$pd_parts/part_$(printf '%04d' $k)" "$pd_want"; then d=$((d+1)); else m=$((m+1)); fi
+  done
+  echo "$d $m"
+}
+
+pd_bytes() { # stdout: 分块目录内文件的总字节数
+  local f s=0
+  for f in "$pd_parts"/* "$pd_parts"/.[!.]*; do [ -f "$f" ] && s=$(( s + $(fsize "$f") )); done
+  echo "$s"
+}
+
+pd_worker() { # $1=worker编号: 轮到自己名下的块逐块下载, 块内断点续传(进度存 part_XXXX.part)
+  local w=$1 k p tmp piece edge tries rc have
+  for (( k=w; k<pd_total; k+=pd_nwork )); do
+    [ -f "$pd_parts/.write_error" ] && return
+    pd_bounds "$k"; [ "$pd_want" -gt 0 ] || continue
+    p="$pd_parts/part_$(printf '%04d' $k)"
+    pd_part_ok "$p" "$pd_want" && continue
+    tmp="$p.part"
+    have=$(fsize "$tmp"); [ "$have" -le "$pd_want" ] || { rm -f "$tmp"; have=0; }
+    for tries in 1 2 3 4 5 6 7 8; do
+      [ "$have" -lt "$pd_want" ] || break
+      edge=${pd_edges[$(( (k + tries - 1) % ${#pd_edges[@]} ))]}
+      piece="$tmp.try.$$"
+      curl -sf --noproxy '*' --resolve "$DLHOST:443:$edge" --resolve "$DLHOST:80:$edge" \
+           -r $((pd_start+have))-$((pd_start+pd_want-1)) -o "$piece" \
            --connect-timeout 15 --speed-time 45 --speed-limit 20480 -A "$UA" \
            "$(cat "$CACHE/pd_url")" 2>/dev/null
       rc=$?
-      if [ "$(fsize "$tmp")" = "$want" ]; then mv "$tmp" "$p"; break; fi
-      rm -f "$tmp"
+      if [ -s "$piece" ]; then cat "$piece" >> "$tmp"; fi   # 断线前已收到的字节先并进进度, 下次从断点接着要
+      rm -f "$piece"
+      have=$(fsize "$tmp")
+      if [ "$have" -eq "$pd_want" ]; then mv -f "$tmp" "$p"; break; fi
       if [ $rc -eq 22 ]; then
-        log "p-w$w 块$idx HTTP错误(可能链接过期), 带锁换链..."
+        log "块$k HTTP 错误(多半是链接过期), 带锁换链..."
         pd_renew "$pd_key" "$pd_plat" || sleep 30
+      elif [ $rc -eq 23 ] || [ $rc -eq 37 ]; then
+        log "块$k 写入失败(磁盘已满或没有写权限)"
+        : > "$pd_parts/.write_error"; return
       else
-        sleep $(( tries*2 ))
+        [ $tries -lt 8 ] && sleep $(( tries < 4 ? tries : 3 ))
       fi
     done
   done
 }
 
-parallel_download() { # <key> <plat> <url> <outdir> <fname> <expected> <workers> → 0=完整成功
+parallel_download() { # <key> <plat> <url> <outdir> <fname> <expected> <workers>
+  # → 0=已拼完(校验交给调用方)  1=没能下完, 可回退单线程(文件仍是有效前缀)  2=收尾失败, 直接停
   pd_key=$1; pd_plat=$2; pd_url=$3; pd_outdir=$4; pd_fname=$5; pd_expected=$6
-  pd_chunk=${BMD_CHUNK:-67108864}   # 64MB/块, 测试可用 BMD_CHUNK=8388608
+  pd_chunk=${BMD_CHUNK:-67108864}   # 64MB/块
   pd_nwork=$7
-  pd_edges=(); load_edges pd_edges   # worker 子进程共享此全局节点表
-  [ ${#pd_edges[@]} -ge 2 ] || { log "并行模式需要>=2个优选节点, 当前不足"; return 1; }
+  pd_edges=(); load_edges pd_edges
+  [ ${#pd_edges[@]} -ge 2 ] || { log "并行模式需要至少 2 个优选节点, 当前只有 ${#pd_edges[@]} 个"; return 1; }
   pd_parts="$pd_outdir/.parts_$pd_fname"
-  mkdir -p "$pd_parts" || return 1
-  find "$pd_parts" -name '*.tmp.*' -delete 2>/dev/null   # 清理上次被杀进程的残tmp
-  pd_total=$(( (pd_expected + pd_chunk - 1) / pd_chunk ))
-  log "并行模式: $pd_total 块 × $((pd_chunk/1024/1024))MB, $pd_nwork worker, 节点轮换"
+  pd_file="$pd_outdir/$pd_fname"
+  pd_s0=$(fsize "$pd_file")          # 进入并行时文件已有的字节数: 原样保留, 并行只下其后的部分
+  [ "$pd_s0" -lt "$pd_expected" ] || return 0
+  mkdir -p "$pd_parts" || return 2
+  find "$pd_parts" -name '*.try.*' -delete 2>/dev/null   # 上次被杀的 worker 留下的碎片
+  rm -f "$pd_parts/.write_error"
   echo "$pd_url" > "$CACHE/pd_url"
 
-  # 旧单线程残档前缀回收(仅当残档小于目标且还没有任何完整块, 避免误切已拼装文件)
-  local oldsz; oldsz=$(fsize "$pd_outdir/$pd_fname")
-  if [ "$oldsz" -gt 0 ] && [ "$oldsz" -lt "$pd_expected" ]; then
-    local ncomplete; ncomplete=$(find "$pd_parts" -name 'part_[0-9]*' | wc -l)
-    if [ "$ncomplete" -eq 0 ]; then
-      local k seed p want
-      seed=$(( oldsz / pd_chunk )); [ $seed -gt $pd_total ] && seed=$pd_total
-      for (( k=0; k<seed; k++ )); do
-        p="$pd_parts/part_$(printf '%04d' $k)"
-        want=$pd_chunk; [ $(( (k+1)*pd_chunk )) -gt $pd_expected ] && want=$(( pd_expected - k*pd_chunk ))
-        [ -s "$p" ] && [ "$(fsize "$p")" = "$want" ] && continue
-        dd if="$pd_outdir/$pd_fname" of="$p" bs=$pd_chunk skip=$(( k*pd_chunk )) count=1 iflag=skip_bytes,count_bytes 2>/dev/null
-        [ "$(fsize "$p")" = "$want" ] && log "回收旧残档块 $k" || rm -f "$p"
-      done
-      rm -f "$pd_outdir/$pd_fname"
-    fi
+  # 块的划分沿用上次的基准; 对不上(文件比基准还短)就清空重来
+  pd_base=$(cat "$pd_parts/base" 2>/dev/null || echo "$pd_s0")
+  case "$pd_base" in ''|*[!0-9]*) pd_base=$pd_s0 ;; esac
+  if [ "$pd_base" -gt "$pd_s0" ] || [ "$pd_base" -ge "$pd_expected" ]; then
+    rm -rf "$pd_parts"; mkdir -p "$pd_parts"; pd_base=$pd_s0
   fi
+  echo "$pd_base" > "$pd_parts/base"
+  pd_total=$(( (pd_expected - pd_base + pd_chunk - 1) / pd_chunk ))
 
-  # 全局重扫循环: 每轮 N worker 并行啃自己名下的块, 缺块进入下一轮
-  local round=0 missing done_n
-  while :; do
-    round=$((round+1)); [ $round -gt 12 ] && { log "并行模式轮次用尽, 分块保留在 $pd_parts"; return 1; }
-    # 第3轮起仍缺块: 深夜/时段切换节点排名会变, 重测优选并刷新节点表
-    if [ $round -ge 3 ]; then
-      missing=0
-      local idx p want
-      for (( idx=0; idx<pd_total; idx++ )); do
-        p="$pd_parts/part_$(printf '%04d' $idx)"
-        want=$pd_chunk; [ $(( (idx+1)*pd_chunk )) -gt $pd_expected ] && want=$(( pd_expected - idx*pd_chunk ))
-        [ -s "$p" ] && [ "$(fsize "$p")" = "$want" ] || { missing=1; break; }
-      done
-      if [ $missing -eq 1 ]; then
-        log "第${round}轮前缺块, 重测优选刷新节点表..."
-        probe --quick >/dev/null 2>&1 && load_edges pd_edges   # 时段切换节点排名会变
-      fi
+  # 两次并行之间文件可能被单线程续传过: 已被文件覆盖的块作废; 跨界的块裁掉头部(没下完的重下)
+  local k p live=0
+  for (( k=0; k<pd_total; k++ )); do
+    pd_bounds "$k"
+    p="$pd_parts/part_$(printf '%04d' $k)"
+    if [ "$pd_want" -le 0 ]; then rm -f "$p" "$p.part"; continue; fi
+    live=$((live+1))
+    if [ "$pd_start" -gt "$pd_ns" ]; then
+      if [ -s "$p" ]; then tail -c +$(( pd_start - pd_ns + 1 )) "$p" > "$p.cut" && mv -f "$p.cut" "$p"
+      else rm -f "$p.part"; fi
     fi
-    local w
-    for (( w=0; w<pd_nwork; w++ )); do pd_worker $w & done
-    wait
-    missing=0
-    local idx p want
-    for (( idx=0; idx<pd_total; idx++ )); do
-      p="$pd_parts/part_$(printf '%04d' $idx)"
-      want=$pd_chunk; [ $(( (idx+1)*pd_chunk )) -gt $pd_expected ] && want=$(( pd_expected - idx*pd_chunk ))
-      [ -s "$p" ] && [ "$(fsize "$p")" = "$want" ] || { missing=1; }
-    done
-    done_n=$(find "$pd_parts" -name 'part_[0-9]*' | wc -l)
-    [ $missing -eq 0 ] && break
-    log "第${round}轮结束: $done_n/$pd_total 块, 缺块重扫"
-    sleep 3
   done
 
-  log "全部块齐, 拼接 $pd_total 块 → $pd_fname ..."
-  : > "$pd_outdir/$pd_fname"
-  local idx
-  for (( idx=0; idx<pd_total; idx++ )); do cat "$pd_parts/part_$(printf '%04d' $idx)" >> "$pd_outdir/$pd_fname"; done
-  local sz; sz=$(fsize "$pd_outdir/$pd_fname")
-  [ "$sz" = "$pd_expected" ] || { log "❌ 拼接后大小不符: $sz / $pd_expected (分块保留在 $pd_parts)"; return 1; }
-  log "拼接完成, 大小校验通过"
-  verify_zip "$pd_outdir/$pd_fname" || { log "❌ CRC校验失败 (分块保留在 $pd_parts 供排查)"; return 1; }
-  log "✅ 并行模式完成: $pd_outdir/$pd_fname"
+  # 空间: 还要下载的部分 + 收尾时一个块的余量(块追加进文件、删除之前短暂并存)
+  local need free; need=$(( pd_expected - pd_s0 - $(pd_bytes) + pd_chunk )); [ "$need" -lt 0 ] && need=0
+  free=$(free_bytes "$pd_outdir")
+  if [ -n "$free" ] && [ "$free" -lt "$need" ]; then
+    log "并行模式空间不足: 约需 $((need/1024/1024))MB, 该磁盘只剩 $((free/1024/1024))MB, 不进入并行"
+    return 1
+  fi
+  log "并行模式: 已下的 $((pd_s0/1024/1024))MB 原样保留, 只下其后 $(( (pd_expected-pd_s0)/1024/1024 ))MB: $live 块 × $((pd_chunk/1024/1024))MB, $pd_nwork worker"
+
+  local round=0 wasted=0 before after stats w pid alive tick
+  local -a wpids tmp_edges
+  while :; do
+    round=$((round+1)); [ $round -gt 400 ] && { log "并行模式轮次用尽, 已下的块保留在 $pd_parts"; return 1; }
+    if [ $wasted -ge 1 ]; then   # 上一轮毫无进展: 节点排名可能已经变了
+      log "上一轮没有进展, 重测优选刷新节点表..."
+      probe --quick >/dev/null 2>&1 && { tmp_edges=(); load_edges tmp_edges; [ ${#tmp_edges[@]} -ge 1 ] && pd_edges=("${tmp_edges[@]}"); }
+    fi
+    before=$(pd_bytes)
+    wpids=(); tick=0
+    for (( w=0; w<pd_nwork; w++ )); do pd_worker $w & wpids+=($!); done
+    while :; do   # 等worker, 每30秒报一次进度
+      alive=0; for pid in "${wpids[@]}"; do kill -0 "$pid" 2>/dev/null && alive=1; done
+      [ "$alive" -eq 1 ] || break
+      sleep 10; tick=$((tick+1))
+      [ $((tick % 3)) -eq 0 ] && log "并行进行中: 已完成 $(pd_count | awk '{print $1"/"$1+$2}') 块"
+    done
+    wait
+    if [ -f "$pd_parts/.write_error" ]; then log "磁盘写入失败, 中止(已下的块保留在 $pd_parts)"; return 2; fi
+    stats=$(pd_count); before_ok=${stats% *}; after_miss=${stats#* }
+    [ "$after_miss" -eq 0 ] && break
+    after=$(pd_bytes)
+    if [ "$after" -gt "$before" ]; then wasted=0; else wasted=$((wasted+1)); fi
+    log "第${round}轮结束: 已完成 ${before_ok} 块, 还差 ${after_miss} 块$([ $wasted -gt 0 ] && echo ' (本轮没有进展)')"
+    [ $wasted -ge 3 ] && { log "连续 3 轮没有进展, 放弃并行(已下的块保留在 $pd_parts)"; return 1; }
+  done
+
+  # ---- 收尾: 按顺序把块追加到文件末尾, 追加成功的块随即删除 ----
+  log "全部块齐, 按顺序追加到文件末尾..."
+  local committed=$pd_s0
+  for (( k=0; k<pd_total; k++ )); do
+    pd_bounds "$k"; [ "$pd_want" -gt 0 ] || continue
+    p="$pd_parts/part_$(printf '%04d' $k)"
+    if ! cat "$p" >> "$pd_file" || [ "$(fsize "$pd_file")" -ne $(( committed + pd_want )) ]; then
+      log "❌ 追加块$k 失败(多半是磁盘已满), 把文件截回 $committed 字节; 分块保留在 $pd_parts"
+      pd_truncate "$pd_file" "$committed"
+      return 2
+    fi
+    committed=$(( committed + pd_want ))
+    rm -f "$p"
+  done
   rm -rf "$pd_parts"
+  return 0
 }
 
-cmd_download() { # download <studio|free> <platform> [outdir] [--no-probe|--probe|--parallel [N]]
-  local key=$1 plat=$2 outdir="." noprobe=false forceprobe=false parallel=false workers=6 a
+rotate_edge() { # $1=原因: 换到下一个优选节点(edges/ei/stall 是调用方的全局变量)
+  [ "${#edges[@]}" -gt 1 ] || return 0
+  ei=$(( (ei+1) % ${#edges[@]} ))
+  log "$1, 切换节点 → ${edges[$ei]} (第${stall}次)"
+}
+
+cmd_download() { # download <产品> <平台> [保存目录] [--no-probe|--probe] [--parallel[=N]]
+  local key=$1 plat=$2 outdir="." noprobe=false forceprobe=false parallel=false workers=5 a
   shift 2
   for a in "$@"; do
     case "$a" in
@@ -505,26 +600,37 @@ cmd_download() { # download <studio|free> <platform> [outdir] [--no-probe|--prob
       --probe) forceprobe=true ;;
       --parallel) parallel=true ;;
       --parallel=*) parallel=true; workers="${a#--parallel=}" ;;
+      -*) log "未知选项: $a"; usage >&2; return 1 ;;
       *) outdir="$a" ;;
     esac
   done
+  case "$workers" in ''|*[!0-9]*|0) log "--parallel=N 的 N 必须是正整数"; return 1 ;; esac
   # Git Bash 下 "D:/中文目录" 风格路径: MSYS stat 可能拿不到大小, 续传判断失效会从0重写文件
   # (实测踩坑)。统一转成 /d/... MSYS 风格, stat 与 原生curl(经MSYS参数转换) 都能正确处理。
   case "$outdir" in [A-Za-z]:[/\\]*) command -v cygpath >/dev/null 2>&1 && outdir=$(cygpath -u "$outdir") ;; esac
   mkdir -p "$outdir" || return 1
   local url; url=$(get_link "$key" "$plat") || return 1
+  warn_http
   local fname; fname=$(basename "${url%%\?*}")
   local expected; expected=$(curl -sI --noproxy '*' --connect-timeout 15 -A "$UA" "$url" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
   [ -n "${BMD_LIMIT:-}" ] && expected=$BMD_LIMIT   # 测试模式: 只下前N字节
   [ -n "$expected" ] || { log "HEAD 获取大小失败"; return 1; }
   log "文件: $fname  大小: $expected 字节  保存到: $outdir"
 
+  # 磁盘空间: 至少要有"还没下的字节数"(并行模式另需一个块的余量, 进入并行时再查)
+  local have free
+  have=$(fsize "$outdir/$fname"); free=$(free_bytes "$outdir")
+  if [ -z "$free" ]; then log "ℹ️ 取不到磁盘剩余空间, 跳过空间检查"
+  elif [ "$free" -lt $(( expected - have )) ]; then
+    log "❌ 磁盘空间不足: 还需 $(( (expected-have)/1024/1024 ))MB, 该磁盘只剩 $(( free/1024/1024 ))MB"; return 1
+  fi
+
   if ! $noprobe; then
-    local route; route=$(cat "$CACHE/proxy" 2>/dev/null)   # get_link 刚刷新过的 API 路由
+    local route; route=$(current_route)   # get_link 刚刷新过的 API 路由
     if $forceprobe; then
       probe || log "测速失败, 回退默认DNS"
     elif [ "$route" = "direct" ]; then
-      log "API 可 https 直达(海外型网络), 跳过前置优选; 默认DNS不佳时会在卡速后自动触发测速"
+      log "API 可 https 直达(海外型网络), 跳过前置优选; 默认DNS不佳时会在断流后自动触发测速"
     elif edges_fresh; then
       log "用近期优选缓存, 最快节点: $(awk 'NR==2{print $1" ("int($2/1048576*100)/100" MB/s)"}' "$CACHE/ips.txt")"
     else
@@ -533,69 +639,68 @@ cmd_download() { # download <studio|free> <platform> [outdir] [--no-probe|--prob
     fi
   fi
   local edges=(); load_edges edges
-  local ei=0 tries=0 stall=0
+  local ei=0 tries=0 stall=0 fails=0 min_gain=$((1<<20)) prc
   while :; do
     local size; size=$(fsize "$outdir/$fname")
     if [ "$size" -ge "$expected" ]; then
       log "下载完成: $size 字节"
-      if verify_zip "$outdir/$fname"; then
-        log "✅ 校验通过, 文件完好: $outdir/$fname"
-      else
-        log "❌ CRC校验失败! 删除残文件重跑"; return 1
-      fi
+      finish_download "$outdir/$fname" || return 1
+      rm -rf "$outdir/.parts_$fname"   # 单线程下完时, 清掉并行模式可能留下的分块
       return 0
     fi
-    # 强制并行模式: 优选节点>=2个时直接进入分块并行
+    # 强制并行模式: 优选节点>=2个时直接进入
     if $parallel && [ ${#edges[@]} -ge 2 ]; then
       [ "$workers" -gt ${#edges[@]} ] && workers=${#edges[@]}   # worker 数不超过可用节点数
-      parallel_download "$key" "$plat" "$url" "$outdir" "$fname" "$expected" "$workers" && return 0
-      log "并行模式未成功, 回退单线程续传"
-      parallel=false
+      parallel_download "$key" "$plat" "$url" "$outdir" "$fname" "$expected" "$workers"; prc=$?
+      [ $prc -eq 2 ] && return 1     # 收尾失败(如磁盘满): 文件仍是有效前缀, 分块保留, 直接停
+      [ $prc -eq 0 ] && continue     # 已拼完 → 回到循环顶部核对大小并校验
+      log "并行模式未成功, 回退单线程续传"; parallel=false
     fi
     tries=$((tries+1)); [ $tries -gt 2000 ] && { log "重试次数用尽, 重跑本命令可续传"; return 1; }
     local res=() range=(-C -)
-    [ -n "${BMD_LIMIT:-}" ] && range=(-r 0-$((BMD_LIMIT-1)))   # 测试模式: 只要前N字节
+    [ -n "${BMD_LIMIT:-}" ] && range=(-r 0-$((expected-1)))   # 测试模式: 只要前N字节
     [ ${#edges[@]} -gt 0 ] && res=(--resolve "$DLHOST:443:${edges[$ei]}" --resolve "$DLHOST:80:${edges[$ei]}")  # 双端口: http直链也钉得住
     log "try=$tries 已下 $((size/1024/1024))MB/$((expected/1024/1024))MB ($(awk "BEGIN{printf \"%.1f%%\", $size*100/$expected}")) 节点=${edges[$ei]:-默认DNS}"
     local http; http=$(curl -sfL --noproxy '*' "${range[@]}" -o "$outdir/$fname" --connect-timeout 15 \
         --speed-time 45 --speed-limit 102400 -A "$UA" ${res[@]+"${res[@]}"} \
         -w '%{http_code}' "$url" 2>/dev/null)
-    local rc=$?
-    local nsz; nsz=$(fsize "$outdir/$fname")
+    local rc=$? nsz gain
+    nsz=$(fsize "$outdir/$fname"); gain=$(( nsz - size ))
     [ "$nsz" -ge "$expected" ] && continue
     if [ $rc -eq 22 ] && [ "$http" = "403" ]; then
       log "链接过期, 自动换新..."; url=$(get_link "$key" "$plat") || return 1; sleep 2; continue
     fi
-    if [ $rc -eq 28 ] || [ $rc -eq 7 ]; then  # 卡速/连不上 → 轮换优选节点
-      stall=$((stall+1))
-      if [ ${#edges[@]} -gt 1 ]; then
-        ei=$(( (ei+1) % ${#edges[@]} )); log "速度不佳, 切换节点 → ${edges[$ei]} (第${stall}次)"
-      fi
-      # 拥堵自动降级: 连续卡速且可用节点>=3 → 切分块并行(各路径带宽独立, 可叠加)
-      if [ $stall -ge 3 ] && [ ${#edges[@]} -ge 3 ] && [ "$parallel" = false ]; then
-        log "连续${stall}次卡速, 疑似全网段拥堵 → 自动切换分块并行模式"
-        local pw=${#edges[@]}; [ $pw -gt 6 ] && pw=6
-        parallel_download "$key" "$plat" "$url" "$outdir" "$fname" "$expected" "$pw" && return 0
-        log "并行模式未成功, 继续单线程轮换"
-        parallel=true   # 本次下载内不再反复触发
-        stall=0
-        continue
-      fi
-      local rth=6; [ ${#edges[@]} -eq 0 ] && rth=2   # 手里没有优选节点时更早触发重测
-      if [ $stall -ge $rth ]; then
-        log "连续${stall}次断流, 重测优选..."
-        probe && load_edges edges
-        ei=0; stall=0
-      fi
-    else
-      log "断开 rc=$rc http=$http 本轮+$((nsz-size))B, 2秒后续传"
+    case $rc in
+      23|37) log "❌ 写入失败(rc=$rc): 磁盘已满或没有写权限, 中止(已下的进度保留)"; return 1 ;;
+      28|7|6|5|35|52)   # 卡速 / 连不上 / 解析失败 / 握手失败 / 空响应: 这个节点不行
+        stall=$((stall+1)); rotate_edge "断流(rc=$rc)" ;;
+      56|55|18|92|16|29|32)   # 连接中途断开: 本轮几乎没拿到数据才算这个节点不行
+        if [ "$gain" -lt "$min_gain" ]; then stall=$((stall+1)); rotate_edge "断线且本轮没拿到数据(rc=$rc)"
+        else log "连接中断 rc=$rc, 本轮已下 $((gain/1024/1024))MB, 2秒后原节点续传"; fi ;;
+      *) log "断开 rc=$rc http=$http, 本轮+$((gain/1024/1024))MB, 2秒后续传" ;;
+    esac
+    fails=$((fails+1))
+    # 自动降级: 连续 3 次没能一口气下完(断线或卡速)且节点>=3 → 分块并行(已下部分原样保留)
+    if [ "$parallel" = false ] && [ $fails -ge 3 ] && [ ${#edges[@]} -ge 3 ]; then
+      log "连续${fails}次没能下完, 切换分块并行模式"
+      parallel_download "$key" "$plat" "$url" "$outdir" "$fname" "$expected" "$(( ${#edges[@]} > 5 ? 5 : ${#edges[@]} ))"; prc=$?
+      [ $prc -eq 2 ] && return 1
+      [ $prc -eq 0 ] && continue
+      log "并行模式未成功, 继续单线程轮换"; parallel=true; stall=0; fails=0; continue
+    fi
+    local rth=6; [ ${#edges[@]} -eq 0 ] && rth=2   # 手里没有优选节点时更早触发重测
+    if [ $stall -ge $rth ]; then
+      log "连续${stall}次断流, 重测优选..."
+      probe && load_edges edges
+      ei=0; stall=0
     fi
     sleep 2
   done
 }
 
-cmd_link() { # link <studio|free> <platform>
+cmd_link() { # link <产品> <平台>
   local url; url=$(get_link "$1" "$2") || return 1
+  warn_http
   local exp; exp=$(echo "$url" | sed 's/.*Expires=//' | tr -dc '0-9')
   local len; len=$(curl -sI --noproxy '*' --connect-timeout 15 -A "$UA" "$url" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')
   echo "文件: $(basename "${url%%\?*}")"

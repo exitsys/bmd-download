@@ -23,7 +23,7 @@
 
 ## 快速开始
 
-依赖：`bash` + `curl` + `python3`（Git Bash / WSL / Linux / macOS 均可）
+依赖：`bash` + `curl` + `python3`。在 Git Bash (Windows) 上实测；WSL / Linux / macOS 按相同依赖编写，但没有实测记录。
 
 ```bash
 git clone https://github.com/exitsys/bmd-download.git
@@ -39,19 +39,21 @@ bash scripts/bmd.sh list                    # 列出 BMD 全系产品线(39条)
 bash scripts/bmd.sh versions desktop-video windows  # 查某产品全部版本历史
 bash scripts/bmd.sh download desktop-video windows  # 下 BMD 全系软件(驱动/固件/Fusion/ATEM/SDK)
 bash scripts/bmd.sh download desktop-video@16.3 windows  # 指定历史版本(回退旧驱动)
-bash scripts/bmd.sh download studio windows --parallel   # 全网段拥堵时的分块并行模式
+bash scripts/bmd.sh download studio windows --parallel   # 分块并行模式(连续3次没下完也会自动切入)
 bash scripts/bmd.sh probe                   # CloudFront 优选测速(两段并行约1-3分钟)
 bash scripts/bmd.sh probe --quick           # 只重测已知可用节点(约半分钟)
 bash scripts/bmd.sh help                    # 完整帮助
 ```
 
-**海外服务器**用零依赖单文件版更省事（最新版 Studio Windows，断点续传 + 完成后大小与 zip CRC 校验；国内机器加 `BMD_PROXY=socks5h://ip:端口` 也可用）：
+**海外服务器**用零依赖单文件版更省事（最新版 Studio Windows，断点续传 + 完成后大小与 zip CRC 校验；国内机器加 `BMD_PROXY=socks5h://ip:端口` 也可用。只在 Git Bash 上测过，没有在海外网络或 Linux 上实跑过）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/exitsys/bmd-download/main/scripts/bmd-server-dl.sh | bash
 ```
 
-`download` 一条命令到底：查最新版本 → 换直链 → 优选节点（两段并行约 1-3 分钟，结果缓存 12 小时；API 可 https 直连的海外型网络自动跳过，`--probe` 可强制）→ 断点续传 → 链接过期自动换 → 速度不佳自动轮换节点 → 下载完成自动做 zip CRC 校验。中断后**重跑同一条命令即续传**。
+`download` 一条命令到底：查最新版本 → 换直链 → 检查磁盘空间 → 优选节点（两段并行约 1-3 分钟，结果缓存 12 小时；API 可 https 直连的海外型网络自动跳过，`--probe` 可强制）→ 断点续传 → 链接过期自动换 → 断线自动续传、卡速自动轮换节点 → 连续 3 次没能下完自动切分块并行 → 下载完成后 zip CRC 校验（非 zip 文件只核对字节数，日志会如实说明）。中断后**重跑同一条命令即续传**。
+
+实测环境：Windows + Git Bash + 国内宽带（三次 9GB+ 安装包完整下载并通过 CRC）。Linux / macOS / 海外直连路径**没有实测记录**。
 
 ## 工作原理
 
@@ -77,13 +79,14 @@ CloudFront 全球边缘节点共享同一批 IP 段，节点靠 TLS SNI 区分�
 
 - **链接缓存复用**：官网换链接口限流约 3 次/小时/IP，未过期的链接存 `~/.bmd/` 直接复用
 - **限流退避**：换链 403 自动指数退避重试，并提示等待窗口
-- **代理自动探测与路由**：只用于访问官网 API（实测 BMD **自家边缘**对大陆来源 IP 全站 301 强制降级 https→http——TLS 对端持 DigiCert 签发的 `*.blackmagicdesign.com` 真证书，并非运营商劫持；降级后 80 端口服务完好），依次尝试 `BMD_PROXY` → https 直连 → 常见本地代理端口（7890/7897/10808/10809/1080）→ 环境变量代理 → **http 明文直连回落**（无任何代理也能换链，打印告警并强制校验直链域名 `*.blackmagicdesign.com`）；**下载文件本身永远直连 CDN**。所有 curl 均以 `--noproxy` 显式钉死代理行为，免疫 `NO_PROXY`/`https_proxy` 等代理环境变量干扰（curl 的 `NO_PROXY` 优先级高于显式 `-x`，不钉死时设了 `NO_PROXY=*` 的 shell 里代理探测会全部静默失效）
-- **卡速自动换节点**：45 秒低于 100KB/s 判定卡速，自动轮换到下一个优选节点；连续断流自动重测优选（手里没有优选节点时 2 次即触发）；API 可 https 直连（海外型）的网络默认跳过前置优选，`download --probe` 可强制
-- **全网段拥堵模式（分块并行）**：实测晚高峰所有边缘节点单路径都被限速（0.1-0.5MB/s），但不同节点的路径带宽互相独立——连续 3 次卡速自动切入（或 `--parallel[=N]` 强制）：64MB 分块 × N worker 各钉一个节点并行下载，吞吐实测 5.7 倍；块级断点续传、旧残档前缀自动回收、带锁换链防限流、缺块自动重扫并重测优选、拼接后完整校验
+- **代理自动探测与路由**：只用于访问官网 API（实测 BMD **自家边缘**对大陆来源 IP 全站 301 强制降级 https→http——TLS 对端持 DigiCert 签发的 `*.blackmagicdesign.com` 真证书，并非运营商劫持；降级后 80 端口服务完好），依次尝试 `BMD_PROXY` → https 直连 → 常见本地代理端口（7890/7897/10808/10809/1080）→ 环境变量代理 → **http 明文直连回落**（无任何代理也能换链；每次运行都会提示，并强制校验直链域名 `*.blackmagicdesign.com`；该路由只缓存 10 分钟，代理恢复后自动回到 https）；**下载文件本身永远直连 CDN**。所有 curl 均以 `--noproxy` 显式钉死代理行为，免疫 `NO_PROXY`/`https_proxy` 等代理环境变量干扰（curl 的 `NO_PROXY` 优先级高于显式 `-x`，不钉死时设了 `NO_PROXY=*` 的 shell 里代理探测会全部静默失效）
+- **磁盘空间检查**：开始前核对剩余空间，不够直接拒绝；并行模式另需一个块的余量，不够就留在单线程
+- **断线与卡速**：连接中途断开自动从断点续传，本轮几乎没拿到数据才换节点；45 秒低于 100KB/s 判定卡速并轮换节点；连续断流自动重测优选（手里没有优选节点时 2 次即触发）；写盘失败（磁盘满等）直接中止，不空转重试；API 可 https 直连（海外型）的网络默认跳过前置优选，`download --probe` 可强制
+- **分块并行模式**：拥堵时各边缘节点的路径带宽互相独立。连续 3 次断线/卡速没能下完自动切入（或 `--parallel[=N]` 强制）：多个 worker 按块并行下载**文件末尾之后**的部分，已下部分原样保留、不拷贝不删除；worker 在块内断点续传；收尾时按顺序把块追加到文件末尾，任何时刻文件都是有效前缀。磁盘峰值约为"剩余部分 + 一个块"。一次实测（2026-10 晚高峰）总吞吐从单连接 0.3 MB/s 提到 1.8–3.3 MB/s，不同网络会不同
 
 ## 作为 AI Agent Skill 安装
 
-本仓库同时是一个 [ZCode](https://zcode.ai) / Claude Code 风格的 skill，装好后直接对 AI 说"帮我下载最新版达芬奇 Studio"即可自动调用：
+本仓库同时是一个 ZCode / Claude Code 风格的 skill，装好后直接对 AI 说"帮我下载最新版达芬奇 Studio"即可自动调用：
 
 ```bash
 # 用户级(所有项目可用)
@@ -98,7 +101,7 @@ git clone https://github.com/exitsys/bmd-download.git .agents/skills/bmd-downloa
 - **免费版不支持**：官网免费版下载接口要求完整注册表单，本脚本只实现 Studio 版的免表单 Download Only 流程；免费版请去官网页面下载
 - **限流**：换链接口约 3 次/小时/IP，脚本已做缓存和退避，重度使用请等待或换出口
 - **优选结果随时段漂移**：缓存 12 小时自动过期重测；感觉变慢手动跑 `probe`
-- **CloudFront 中国网段**（120.52.x / 180.163.x / 111.13.x 等）只服务有 ICP 备案的站点，官网没备案，脚本已自动排除
+- **CloudFront 中国网段**（120.52.x / 180.163.x / 111.13.x 等）：从国内网络抽测为连接超时，不可用，脚本已自动排除
 
 ## FAQ
 
@@ -112,7 +115,10 @@ git clone https://github.com/exitsys/bmd-download.git .agents/skills/bmd-downloa
 删除残留的 zip 重跑，断点续传不会自动修复坏块。
 
 **Q: 没有代理能用吗？**
-能。海外/未被降级的网络直接 https 直连；国内无代理时自动回落 http 明文直连换链（BMD 对大陆 IP 强制降级，属官方边缘行为，非故障）。明文通道理论上可被篡改，脚本已强制校验返回直链的域名（`*.blackmagicdesign.com`）、下载完成后做 zip CRC 全量校验，并打印告警；该模式下签名直链按 http 协议签名、无法升级 https（改写协议即 404）。介意请配置 `BMD_PROXY`——有代理时换链走 https，下载文件本身则永远直连 CDN。
+能。海外/未被降级的网络直接 https 直连；国内无代理时自动回落 http 明文直连换链（BMD 对大陆 IP 强制降级，属官方边缘行为，非故障）。明文通道可被窃听或篡改：脚本只校验返回直链的域名（`*.blackmagicdesign.com`），下载后的 zip CRC 能发现意外损坏、但不能证明内容没被改过。每次运行都会提示一次；该路由只缓存 10 分钟，代理恢复后自动回到 https。该模式下签名直链按 http 协议签名、无法升级 https（改写协议即 404）。介意请配置 `BMD_PROXY`——有代理时换链走 https，下载文件本身则永远直连 CDN。
+
+**Q: 非 zip 文件怎么校验？**
+只核对字节数，日志会写明"未做内容校验"。
 
 **Q: 想下其它 Blackmagic 软件（驱动/固件/Fusion/ATEM/SDK）？**
 直接支持：`list` 列产品线 → `versions` 查版本 → `download <产品键> <平台> [@版本]` 下载（官网全目录 1200+ 条目通用，含任意历史版本回退）。仅少数标记"需注册表单"的条目不支持（如免费版达芬奇），脚本会明确提示。
